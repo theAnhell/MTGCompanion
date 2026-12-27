@@ -72,6 +72,10 @@ export interface Recommendation {
   cardName: string
   /** Null for a cut EDHREC doesn't list for this commander at all. */
   inclusionRate: number | null
+  /** EDHREC synergy, in percentage points like inclusionRate. */
+  synergy: number | null
+  /** inclusionRate + weighted synergy: what ranking and thresholds use. */
+  score: number | null
   role: ArchetypeRole | null
   sourceType: RecommendationSourceType | null
   sourceDeckId: string | null
@@ -115,6 +119,8 @@ export interface BinderCardFit {
   deckName: string
   commanderName: string
   inclusionRate: number
+  synergy: number | null
+  score: number
   edhrecUrl: string
 }
 
@@ -123,6 +129,8 @@ export interface CardFitResult {
   deckName: string
   commanderName: string
   inclusionRate: number
+  synergy: number | null
+  score: number
   edhrecUrl: string
 }
 

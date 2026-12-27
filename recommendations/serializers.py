@@ -9,6 +9,8 @@ class RecommendationSerializer(serializers.Serializer):
     inclusionRate = serializers.DecimalField(
         source="inclusion_rate", max_digits=5, decimal_places=1, coerce_to_string=False, allow_null=True
     )
+    synergy = serializers.FloatField(allow_null=True)
+    score = serializers.FloatField(allow_null=True)
     role = serializers.CharField(allow_null=True)
     sourceType = serializers.CharField(source="source_type", allow_null=True)
     sourceDeckId = serializers.UUIDField(source="source_deck_id", allow_null=True)
@@ -25,6 +27,8 @@ class CardFitSerializer(serializers.Serializer):
     inclusionRate = serializers.DecimalField(
         source="inclusion_rate", max_digits=5, decimal_places=1, coerce_to_string=False
     )
+    synergy = serializers.FloatField(allow_null=True)
+    score = serializers.FloatField()
     edhrecUrl = serializers.CharField(source="edhrec_url")
 
 
@@ -36,4 +40,6 @@ class BinderCardFitSerializer(serializers.Serializer):
     inclusionRate = serializers.DecimalField(
         source="inclusion_rate", max_digits=5, decimal_places=1, coerce_to_string=False
     )
+    synergy = serializers.FloatField(allow_null=True)
+    score = serializers.FloatField()
     edhrecUrl = serializers.CharField(source="edhrec_url")

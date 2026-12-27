@@ -43,6 +43,11 @@ class Recommendation(models.Model):
     # at all — below EDHREC's own cutoff, so the weakest fit of all rather
     # than an unknown (see recommendations.services.get_candidate_removes).
     inclusion_rate = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    # EDHREC synergy as a percentage (same unit as inclusion_rate) and the
+    # fit score built from both (recommendations.services.fit_score), which
+    # is what thresholds and ranking use. Null alongside inclusion_rate.
+    synergy = models.FloatField(null=True, blank=True)
+    score = models.FloatField(null=True, blank=True)
     # Null for plain inclusion-rate-driven suggestions; set when this add
     # specifically exists to close an archetype role gap (see
     # recommendations.services.get_role_gap_adds).
@@ -65,7 +70,7 @@ class Recommendation(models.Model):
 
     class Meta:
         db_table = "recommendations"
-        ordering = ["-inclusion_rate"]
+        ordering = ["-score"]
         indexes = [models.Index(fields=["deck"], name="idx_recommendations_deck_id")]
         constraints = [
             models.UniqueConstraint(fields=["deck", "action", "card_name"], name="uq_recommendations_deck_action_card")

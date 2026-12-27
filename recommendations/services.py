@@ -1,6 +1,6 @@
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Case, DecimalField, F, When
+from django.db.models import Case, F, FloatField, When
 from django.utils import timezone
 
 from binder.models import BinderCard
@@ -79,7 +79,42 @@ def get_card_sources(player_id, card_names, exclude_deck_id=None) -> dict[str, d
     return sources
 
 
+def fit_score(inclusion_rate, synergy) -> float | None:
+    """How much a commander wants a card: EDHREC inclusion rate (%) plus a
+    weighted share of its synergy (%). Synergy is how much more often decks
+    for THIS commander run the card than decks of the same colours in
+    general, so it lifts commander-specific cards (Deflecting Palm for
+    Queen Marchesa: 63.7% inclusion, +56.5% synergy) above generic staples
+    (Sol Ring: 87.4%, -0.6%) and protects them from being cut. None when
+    EDHREC doesn't list the card (no inclusion rate)."""
+    if inclusion_rate is None:
+        return None
+    return round(float(inclusion_rate) + settings.RECOMMENDATION_SYNERGY_WEIGHT * (synergy or 0) * 100, 1)
+
+
+def _scored(card_name, inclusion_rate, synergy) -> dict:
+    """A candidate dict carrying EDHREC's synergy as a percentage (same unit
+    as inclusion_rate) and the fit score used for thresholds and ranking."""
+    return {
+        "card_name": card_name,
+        "inclusion_rate": inclusion_rate,
+        "synergy": None if synergy is None else round(synergy * 100, 1),
+        "score": fit_score(inclusion_rate, synergy),
+    }
+
+
+def _commander_stats(commander_id, card_names) -> list[dict]:
+    return [
+        _scored(name, rate, synergy)
+        for name, rate, synergy in CommanderCardStat.objects.filter(
+            commander_id=commander_id, card_name__in=card_names
+        ).values_list("card_name", "inclusion_rate", "synergy")
+    ]
+
+
 def get_candidate_adds(deck_id, threshold: float | None = None) -> list[dict]:
+    """Collection cards whose fit score for this deck's commander is at or
+    above the threshold, best first."""
     threshold = settings.RECOMMENDATION_ADD_THRESHOLD if threshold is None else threshold
     deck = Deck.objects.get(pk=deck_id)
     collection_names = get_player_collection_card_names(deck.owner_id, exclude_deck_id=deck.id)
@@ -87,15 +122,14 @@ def get_candidate_adds(deck_id, threshold: float | None = None) -> list[dict]:
     candidate_names = collection_names - deck_card_names
     if not candidate_names:
         return []
-    stats = CommanderCardStat.objects.filter(
-        commander_id=deck.commander_id, card_name__in=candidate_names, inclusion_rate__gte=threshold
-    )
-    return [{"card_name": s.card_name, "inclusion_rate": s.inclusion_rate} for s in stats]
+    adds = [c for c in _commander_stats(deck.commander_id, candidate_names) if c["score"] >= threshold]
+    return sorted(adds, key=lambda c: (-c["score"], c["card_name"]))
 
 
 def get_candidate_removes(deck_id, threshold: float | None = None, exclude_basics: bool = True) -> list[dict]:
-    """Cut candidates: deck cards EDHREC rates at or below the threshold for
-    this commander, plus cards its page doesn't list at all
+    """Cut candidates: deck cards whose fit score for this commander is at or
+    below the threshold (weakest first — a high-synergy card is protected
+    even at low inclusion), plus cards its page doesn't list at all
     (inclusion_rate=None). EDHREC only lists a commander's top couple of
     hundred cards (down to roughly 5% inclusion), so an unlisted card is
     played even less than anything it does list — the weakest fits, not
@@ -117,19 +151,17 @@ def get_candidate_removes(deck_id, threshold: float | None = None, exclude_basic
     if not commander_stats.exists():
         return []
 
-    rates = dict(commander_stats.filter(card_name__in=deck_card_names).values_list("card_name", "inclusion_rate"))
-    rated = sorted(
-        ({"card_name": name, "inclusion_rate": rate} for name, rate in rates.items() if rate <= threshold),
-        key=lambda c: (c["inclusion_rate"], c["card_name"]),
-    )
-    unlisted = [{"card_name": name, "inclusion_rate": None} for name in sorted(deck_card_names - rates.keys())]
+    stats = _commander_stats(deck.commander_id, deck_card_names)
+    rated = sorted((c for c in stats if c["score"] <= threshold), key=lambda c: (c["score"], c["card_name"]))
+    listed_names = {c["card_name"] for c in stats}
+    unlisted = [_scored(name, None, None) for name in sorted(deck_card_names - listed_names)]
     return unlisted + rated
 
 
 def find_best_decks_for_card(player_id, card_name: str, limit: int = 5) -> list[dict]:
     """The inverse of get_candidate_adds: given one card, rank the player's
     OTHER decks (excluding any that already run it) by how strongly their
-    commander's EDHREC page recommends it. Decks whose commander has no
+    commander's EDHREC page recommends it (fit score: inclusion + synergy). Decks whose commander has no
     CommanderCardStat row for this card are dropped entirely — same "no data,
     no suggestion" convention as get_candidate_adds."""
     decks = list(Deck.objects.filter(owner_id=player_id).select_related("commander"))
@@ -153,7 +185,7 @@ def find_best_decks_for_card(player_id, card_name: str, limit: int = 5) -> list[
                 continue
 
     stats_by_commander = {
-        s.commander_id: s.inclusion_rate
+        s.commander_id: _scored(card_name, s.inclusion_rate, s.synergy)
         for s in CommanderCardStat.objects.filter(
             commander_id__in={d.commander_id for d in candidate_decks}, card_name=card_name
         )
@@ -164,19 +196,21 @@ def find_best_decks_for_card(player_id, card_name: str, limit: int = 5) -> list[
             "deck_id": d.id,
             "deck_name": d.name or d.commander.name,
             "commander_name": d.commander.name,
-            "inclusion_rate": stats_by_commander[d.commander_id],
+            "inclusion_rate": stats_by_commander[d.commander_id]["inclusion_rate"],
+            "synergy": stats_by_commander[d.commander_id]["synergy"],
+            "score": stats_by_commander[d.commander_id]["score"],
             "edhrec_url": get_edhrec_url(d.commander),
         }
         for d in candidate_decks
         if d.commander_id in stats_by_commander
     ]
-    results.sort(key=lambda r: r["inclusion_rate"], reverse=True)
+    results.sort(key=lambda r: r["score"], reverse=True)
     return results[:limit]
 
 
 def find_binder_card_fits(player_id) -> list[dict]:
     """For every card in the player's binder, the single deck (among the
-    player's own) that wants it most per EDHREC — skipping decks that
+    player's own) that wants it most per EDHREC (highest fit score) — skipping decks that
     already run the card. Batched in a handful of queries rather than
     looping find_best_decks_for_card per card, since a binder can run into
     the hundreds of cards. Cards with no matching deck are simply absent
@@ -199,29 +233,30 @@ def find_binder_card_fits(player_id) -> list[dict]:
     stats_by_commander: dict = {}
     for s in CommanderCardStat.objects.filter(
         commander_id__in={d.commander_id for d in decks}, card_name__in=binder_card_names
-    ).values("commander_id", "card_name", "inclusion_rate"):
-        stats_by_commander.setdefault(s["commander_id"], {})[s["card_name"]] = s["inclusion_rate"]
+    ).values("commander_id", "card_name", "inclusion_rate", "synergy"):
+        stats_by_commander.setdefault(s["commander_id"], {})[s["card_name"]] = _scored(
+            s["card_name"], s["inclusion_rate"], s["synergy"]
+        )
 
     best_by_card: dict[str, dict] = {}
     for d in decks:
         card_rates = stats_by_commander.get(d.commander_id)
         if not card_rates:
             continue
-        for card_name, rate in card_rates.items():
+        for card_name, stat in card_rates.items():
             if (d.id, card_name) in already_in_deck:
                 continue
             current_best = best_by_card.get(card_name)
-            if current_best is None or rate > current_best["inclusion_rate"]:
+            if current_best is None or stat["score"] > current_best["score"]:
                 best_by_card[card_name] = {
-                    "card_name": card_name,
+                    **stat,
                     "deck_id": d.id,
                     "deck_name": d.name or d.commander.name,
                     "commander_name": d.commander.name,
-                    "inclusion_rate": rate,
                     "edhrec_url": get_edhrec_url(d.commander),
                 }
 
-    return sorted(best_by_card.values(), key=lambda r: r["inclusion_rate"], reverse=True)
+    return sorted(best_by_card.values(), key=lambda r: r["score"], reverse=True)
 
 
 def get_role_gap_adds(deck_id) -> list[dict]:
@@ -255,26 +290,26 @@ def get_role_gap_adds(deck_id) -> list[dict]:
         )
         if not role_card_names:
             continue
-        stats = CommanderCardStat.objects.filter(
-            commander_id=deck.commander_id, card_name__in=role_card_names
-        ).order_by("-inclusion_rate")[:gap]
-        results.extend({"card_name": s.card_name, "inclusion_rate": s.inclusion_rate, "role": role} for s in stats)
+        best = sorted(
+            _commander_stats(deck.commander_id, role_card_names), key=lambda c: (-c["score"], c["card_name"])
+        )[:gap]
+        results.extend({**c, "role": role} for c in best)
     return results
 
 
 def list_recommendations(deck_id):
-    """Adds best-first (highest inclusion); cuts weakest-first — cards
-    EDHREC doesn't list at all, then lowest inclusion."""
+    """Adds best-first (highest fit score); cuts weakest-first — cards
+    EDHREC doesn't list at all, then lowest fit score."""
     return (
         Recommendation.objects.filter(deck_id=deck_id)
         .annotate(
-            sort_rate=Case(
-                When(action=Recommendation.Action.ADD, then=-F("inclusion_rate")),
-                default=F("inclusion_rate"),
-                output_field=DecimalField(max_digits=5, decimal_places=1),
+            sort_score=Case(
+                When(action=Recommendation.Action.ADD, then=-F("score")),
+                default=F("score"),
+                output_field=FloatField(),
             )
         )
-        .order_by("action", F("sort_rate").asc(nulls_first=True), "card_name")
+        .order_by("action", F("sort_score").asc(nulls_first=True), "card_name")
     )
 
 
@@ -315,6 +350,8 @@ def generate_recommendations(deck_id) -> list[Recommendation]:
                 action=action,
                 card_name=candidate["card_name"],
                 inclusion_rate=candidate["inclusion_rate"],
+                synergy=candidate.get("synergy"),
+                score=candidate.get("score"),
                 role=candidate.get("role"),
                 source_type=candidate.get("source_type"),
                 source_deck_id=candidate.get("source_deck_id"),

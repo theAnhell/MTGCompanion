@@ -111,14 +111,18 @@ MOXFIELD_DECKS_CONFIG_PATH = env(
     "MOXFIELD_DECKS_CONFIG_PATH", default=str(BASE_DIR / "data" / "moxfield-decks.json")
 )
 
-# EDHREC inclusion-rate cutoffs (%) for the recommendation engine: a
-# collection card is worth suggesting as an add once this popular; a card
-# already in the deck is worth suggesting as a cut once this rare.
+# Fit-score cutoffs for the recommendation engine. A card's fit score is its
+# EDHREC inclusion rate (%) plus RECOMMENDATION_SYNERGY_WEIGHT x its synergy
+# (%), so a commander-specific card outranks a generic staple at the same
+# popularity (see recommendations.services.fit_score). A collection card is
+# worth suggesting as an add at or above the add cutoff; a card already in
+# the deck is worth suggesting as a cut at or below the remove cutoff.
 RECOMMENDATION_ADD_THRESHOLD = env.float("RECOMMENDATION_ADD_THRESHOLD", default=60.0)
 RECOMMENDATION_REMOVE_THRESHOLD = env.float("RECOMMENDATION_REMOVE_THRESHOLD", default=15.0)
+RECOMMENDATION_SYNERGY_WEIGHT = env.float("RECOMMENDATION_SYNERGY_WEIGHT", default=0.5)
 
 # Target counts for the archetype/deckbuilding-requirements check (Card.roles).
 DECK_TARGET_RAMP = env.int("DECK_TARGET_RAMP", default=10)
 DECK_TARGET_DRAW = env.int("DECK_TARGET_DRAW", default=10)
 DECK_TARGET_REMOVAL = env.int("DECK_TARGET_REMOVAL", default=10)
-DECK_TARGET_LANDS = env.int("DECK_TARGET_LANDS", default=37)
+DECK_TARGET_LANDS = env.int("DECK_TARGET_LANDS", default=36)

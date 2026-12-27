@@ -1,7 +1,7 @@
 import uuid
 from unittest.mock import patch
 
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from binder.models import BinderCard
@@ -13,6 +13,7 @@ from recommendations.models import Recommendation
 from recommendations.services import (
     find_best_decks_for_card,
     find_binder_card_fits,
+    fit_score,
     generate_recommendations,
     get_candidate_adds,
     get_candidate_removes,
@@ -145,7 +146,7 @@ class GetCandidateRemovesTests(TestCase):
     def test_card_not_on_edhrec_flagged_with_null_rate(self):
         DeckCard.objects.create(deck=self.deck, card_name="Unknown Card", quantity=1)
         results = get_candidate_removes(self.deck.id, threshold=20.0)
-        self.assertIn({"card_name": "Unknown Card", "inclusion_rate": None}, results)
+        self.assertIn({"card_name": "Unknown Card", "inclusion_rate": None, "synergy": None, "score": None}, results)
 
     def test_unlisted_cards_come_before_rated_cuts_lowest_first(self):
         DeckCard.objects.create(deck=self.deck, card_name="Unknown Card", quantity=1)
@@ -494,7 +495,9 @@ class ListRecommendationsTests(TestCase):
         deck = Deck.objects.create(id=uuid.uuid4(), owner=owner, commander=_fresh_commander())
 
         def rec(action, name, rate):
-            Recommendation.objects.create(player=owner, deck=deck, action=action, card_name=name, inclusion_rate=rate)
+            Recommendation.objects.create(
+                player=owner, deck=deck, action=action, card_name=name, inclusion_rate=rate, score=rate
+            )
 
         rec(Recommendation.Action.ADD, "Add 60", 60.0)
         rec(Recommendation.Action.ADD, "Add 90", 90.0)
@@ -506,3 +509,96 @@ class ListRecommendationsTests(TestCase):
             [r.card_name for r in list_recommendations(deck.id)],
             ["Add 90", "Add 60", "Cut unlisted", "Cut 3", "Cut 10"],
         )
+
+
+@override_settings(RECOMMENDATION_SYNERGY_WEIGHT=0.5)
+class FitScoreTests(SimpleTestCase):
+    def test_adds_weighted_synergy_percentage(self):
+        self.assertEqual(fit_score(60.0, 0.4), 80.0)
+
+    def test_negative_synergy_lowers_score(self):
+        self.assertEqual(fit_score(80.0, -0.2), 70.0)
+
+    def test_missing_synergy_is_plain_inclusion(self):
+        self.assertEqual(fit_score(42.0, None), 42.0)
+
+    def test_unlisted_card_has_no_score(self):
+        self.assertIsNone(fit_score(None, None))
+
+
+@override_settings(RECOMMENDATION_SYNERGY_WEIGHT=0.5)
+class SynergyRankingTests(TestCase):
+    def setUp(self):
+        self.owner = Player.objects.create(id=uuid.uuid4(), name="Owner")
+        self.commander = _fresh_commander()
+        self.deck = Deck.objects.create(id=uuid.uuid4(), owner=self.owner, commander=self.commander)
+
+    def _stat(self, name, rate, synergy, commander=None):
+        CommanderCardStat.objects.create(
+            commander=commander or self.commander, card_name=name, category="c", num_decks=1,
+            potential_decks=1, inclusion_rate=rate, synergy=synergy,
+        )
+
+    def test_high_synergy_card_outranks_more_popular_staple(self):
+        for name in ("Staple", "Signature"):
+            BinderCard.objects.create(id=uuid.uuid4(), player=self.owner, card_name=name, quantity=1)
+        self._stat("Staple", 85.0, -0.01)  # score 84.5
+        self._stat("Signature", 64.0, 0.56)  # score 92.0
+        results = get_candidate_adds(self.deck.id, threshold=60.0)
+        self.assertEqual([r["card_name"] for r in results], ["Signature", "Staple"])
+        self.assertEqual(results[0]["synergy"], 56.0)
+        self.assertEqual(results[0]["score"], 92.0)
+
+    def test_synergy_lifts_card_over_add_threshold(self):
+        BinderCard.objects.create(id=uuid.uuid4(), player=self.owner, card_name="Niche", quantity=1)
+        self._stat("Niche", 45.0, 0.4)  # score 65
+        self.assertEqual([r["card_name"] for r in get_candidate_adds(self.deck.id, threshold=60.0)], ["Niche"])
+
+    def test_high_synergy_card_protected_from_cut(self):
+        DeckCard.objects.create(deck=self.deck, card_name="Low But Synergistic", quantity=1)
+        DeckCard.objects.create(deck=self.deck, card_name="Low And Generic", quantity=1)
+        self._stat("Low But Synergistic", 10.0, 0.3)  # score 25
+        self._stat("Low And Generic", 12.0, -0.1)  # score 7
+        names = [r["card_name"] for r in get_candidate_removes(self.deck.id, threshold=15.0)]
+        self.assertEqual(names, ["Low And Generic"])
+
+    def test_role_gap_picks_highest_score(self):
+        Card.objects.create(name="Popular Rock", roles=["ramp"])
+        Card.objects.create(name="Synergy Rock", roles=["ramp"])
+        for name in ("Popular Rock", "Synergy Rock"):
+            BinderCard.objects.create(id=uuid.uuid4(), player=self.owner, card_name=name, quantity=1)
+        self._stat("Popular Rock", 50.0, 0.0)  # score 50
+        self._stat("Synergy Rock", 40.0, 0.4)  # score 60
+        with self.settings(DECK_TARGET_RAMP=1, DECK_TARGET_DRAW=0, DECK_TARGET_REMOVAL=0, DECK_TARGET_LANDS=0):
+            results = get_role_gap_adds(self.deck.id)
+        self.assertEqual([r["card_name"] for r in results], ["Synergy Rock"])
+
+    def test_card_fit_ranks_decks_by_score(self):
+        other_commander = _fresh_commander("Other")
+        other_deck = Deck.objects.create(id=uuid.uuid4(), owner=self.owner, commander=other_commander)
+        self._stat("Card", 70.0, 0.0)  # score 70 for self.deck
+        self._stat("Card", 60.0, 0.5, commander=other_commander)  # score 85
+        results = find_best_decks_for_card(self.owner.id, "Card")
+        self.assertEqual([r["deck_id"] for r in results], [other_deck.id, self.deck.id])
+        self.assertEqual(results[0]["synergy"], 50.0)
+
+    def test_binder_fit_picks_deck_with_highest_score(self):
+        other_commander = _fresh_commander("Other")
+        other_deck = Deck.objects.create(id=uuid.uuid4(), owner=self.owner, commander=other_commander)
+        BinderCard.objects.create(id=uuid.uuid4(), player=self.owner, card_name="Card", quantity=1)
+        self._stat("Card", 70.0, 0.0)
+        self._stat("Card", 60.0, 0.5, commander=other_commander)
+        [fit] = find_binder_card_fits(self.owner.id)
+        self.assertEqual(fit["deck_id"], other_deck.id)
+        self.assertEqual(fit["score"], 85.0)
+
+    @override_settings(
+        RECOMMENDATION_ADD_THRESHOLD=60.0, RECOMMENDATION_REMOVE_THRESHOLD=15.0,
+        DECK_TARGET_RAMP=0, DECK_TARGET_DRAW=0, DECK_TARGET_REMOVAL=0, DECK_TARGET_LANDS=0,
+    )
+    def test_generate_stores_synergy_and_score(self):
+        BinderCard.objects.create(id=uuid.uuid4(), player=self.owner, card_name="Signature", quantity=1)
+        self._stat("Signature", 64.0, 0.56)
+        generate_recommendations(self.deck.id)
+        rec = Recommendation.objects.get(deck=self.deck, card_name="Signature")
+        self.assertEqual((rec.synergy, rec.score), (56.0, 92.0))

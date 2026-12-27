@@ -6,6 +6,7 @@ import { useApi } from '../lib/useApi'
 import { LoadingState, ErrorState } from './AsyncState'
 import { SectionCard } from './SectionCard'
 import { Badge } from './Badge'
+import { SynergyTag } from './SynergyTag'
 import type { Recommendation } from '../lib/types'
 
 function RecommendationRow({ rec, onChange }: { rec: Recommendation; onChange: (r: Recommendation) => void }) {
@@ -31,7 +32,10 @@ function RecommendationRow({ rec, onChange }: { rec: Recommendation; onChange: (
             Not on EDHREC
           </span>
         ) : (
-          <span className="tabular-nums shrink-0 text-muted">{rec.inclusionRate}%</span>
+          <>
+            <span className="tabular-nums shrink-0 text-muted">{rec.inclusionRate}%</span>
+            <SynergyTag synergy={rec.synergy} />
+          </>
         )}
         {rec.role && <Badge tone="good">{rec.role[0].toUpperCase() + rec.role.slice(1)}</Badge>}
         {rec.sourceType === 'binder' && <Badge>Binder</Badge>}

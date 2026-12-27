@@ -47,6 +47,15 @@ function buildColumns(fitsByCard: Map<string, BinderCardFit>): Column<BinderCard
         return fit ? `${fit.inclusionRate}%` : '—'
       },
     },
+    {
+      header: 'Synergy',
+      align: 'right',
+      sortValue: (c) => fitsByCard.get(c.cardName)?.synergy ?? -Infinity,
+      render: (c) => {
+        const synergy = fitsByCard.get(c.cardName)?.synergy
+        return synergy == null ? '—' : `${synergy > 0 ? '+' : ''}${Math.round(synergy)}%`
+      },
+    },
   ]
 }
 

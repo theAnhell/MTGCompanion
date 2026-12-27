@@ -5,6 +5,7 @@ import { ApiError, getCardFit, searchCards } from '../lib/api'
 import type { CardFitResult, CardSummary } from '../lib/types'
 import { LoadingState, ErrorState } from './AsyncState'
 import { SectionCard } from './SectionCard'
+import { SynergyTag } from './SynergyTag'
 
 function CardPicker({ onSelect }: { onSelect: (card: CardSummary) => void }) {
   const [query, setQuery] = useState('')
@@ -83,6 +84,7 @@ function FitRow({ fit }: { fit: CardFitResult }) {
       <Link to={`/decks/${fit.deckId}`} className="min-w-0 flex-1 truncate text-sm font-medium text-primary hover:underline">
         {fit.deckName}
       </Link>
+      <SynergyTag synergy={fit.synergy} />
       <span className="tabular-nums shrink-0 text-sm text-muted">{fit.inclusionRate}%</span>
       <a
         href={fit.edhrecUrl}
