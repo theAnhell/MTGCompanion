@@ -6,6 +6,8 @@ import requests
 from django.db import transaction
 from django.utils import timezone
 
+from cards.models import Card
+
 from .models import Commander, CommanderCardStat
 
 EDHREC_JSON_URL = "https://json.edhrec.com/pages/commanders/{slug}.json"
@@ -120,13 +122,42 @@ def _extract_current_rank(payload: dict) -> int | None:
     return rank_over_time[latest_month].get("rank")
 
 
+def _canonicalize_card_names(rows: list[dict]) -> list[dict]:
+    """EDHREC names double-faced, adventure and MDFC cards by their front
+    face only ("An Unexpected Party"), while decks, the binder and the Card
+    table use Scryfall's full name ("An Unexpected Party // At the Door").
+    Rewrite front-face names to the full name so stats join against deck
+    cards. Names that already match a Card exactly (incl. split cards like
+    "Wear // Tear", which EDHREC names in full) are left alone, as are
+    front faces shared by more than one card."""
+    names = [r["card_name"] for r in rows]
+    exact = set(Card.objects.filter(name__in=names).values_list("name", flat=True))
+    unmatched = {n for n in names if n not in exact}
+    if not unmatched:
+        return rows
+
+    full_by_front: dict[str, str | None] = {}
+    for full in Card.objects.filter(name__contains=" // ").values_list("name", flat=True):
+        front = full.split(" // ")[0]
+        if front in unmatched:
+            full_by_front[front] = None if front in full_by_front else full
+
+    taken = set(names)
+    for row in rows:
+        full = full_by_front.get(row["card_name"])
+        if full and full not in taken:
+            row["card_name"] = full
+            taken.add(full)
+    return rows
+
+
 def sync_commander_card_stats(commander_id) -> int:
     """Fetches this commander's EDHREC page and full-replaces its cached card
     stats. Returns the number of cards synced."""
     commander = Commander.objects.get(pk=commander_id)
     slug = commander.edhrec_slug or slugify_commander_name(commander.name)
     payload = _fetch_edhrec_payload(slug)
-    rows = _flatten_card_stats(payload)
+    rows = _canonicalize_card_names(_flatten_card_stats(payload))
     rank = _extract_current_rank(payload)
 
     with transaction.atomic():

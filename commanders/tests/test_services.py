@@ -5,8 +5,10 @@ from unittest.mock import MagicMock, patch
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
+from cards.models import Card
 from commanders.models import Commander, CommanderCardStat
 from commanders.services import (
+    _canonicalize_card_names,
     _extract_current_rank,
     _flatten_card_stats,
     get_edhrec_url,
@@ -169,6 +171,40 @@ class ExtractCurrentRankTests(SimpleTestCase):
         self.assertIsNone(_extract_current_rank({}))
 
 
+class CanonicalizeCardNamesTests(TestCase):
+    def _rows(self, *names):
+        return [{"card_name": n} for n in names]
+
+    def test_front_face_mapped_to_full_name(self):
+        Card.objects.create(name="An Unexpected Party // At the Door")
+        rows = _canonicalize_card_names(self._rows("An Unexpected Party"))
+        self.assertEqual(rows[0]["card_name"], "An Unexpected Party // At the Door")
+
+    def test_exact_match_untouched(self):
+        # Split cards are named in full by EDHREC already.
+        Card.objects.create(name="Wear // Tear")
+        Card.objects.create(name="Sol Ring")
+        rows = _canonicalize_card_names(self._rows("Wear // Tear", "Sol Ring"))
+        self.assertEqual([r["card_name"] for r in rows], ["Wear // Tear", "Sol Ring"])
+
+    def test_single_faced_card_sharing_front_name_is_not_remapped(self):
+        # A real card named exactly like another card's front face wins.
+        Card.objects.create(name="Brainstorm")
+        Card.objects.create(name="Harmonized Trio // Brainstorm")
+        rows = _canonicalize_card_names(self._rows("Brainstorm"))
+        self.assertEqual(rows[0]["card_name"], "Brainstorm")
+
+    def test_ambiguous_front_face_left_alone(self):
+        Card.objects.create(name="Twin // Face One")
+        Card.objects.create(name="Twin // Face Two")
+        rows = _canonicalize_card_names(self._rows("Twin"))
+        self.assertEqual(rows[0]["card_name"], "Twin")
+
+    def test_unknown_name_left_alone(self):
+        rows = _canonicalize_card_names(self._rows("Not A Card"))
+        self.assertEqual(rows[0]["card_name"], "Not A Card")
+
+
 class SyncCommanderCardStatsTests(TestCase):
     def setUp(self):
         self.commander = Commander.objects.create(id=uuid.uuid4(), name="Queen Marchesa")
@@ -204,6 +240,30 @@ class SyncCommanderCardStatsTests(TestCase):
         self.assertEqual(self.commander.edhrec_rank, 77)
         self.assertIsNotNone(self.commander.edhrec_synced_at)
         self.assertEqual(CommanderCardStat.objects.filter(commander=self.commander).count(), 1)
+
+    @patch("commanders.services.requests.get")
+    def test_double_faced_card_stored_under_full_name(self, mock_get):
+        Card.objects.create(name="Grave Researcher // Reanimate")
+        payload = {
+            "container": {
+                "json_dict": {
+                    "cardlists": [
+                        {
+                            "tag": "creatures",
+                            "header": "Creatures",
+                            "cardviews": [{"name": "Grave Researcher", "num_decks": 20, "potential_decks": 100}],
+                        }
+                    ]
+                }
+            },
+            "panels": {},
+        }
+        mock_get.return_value = self._mock_response(payload)
+
+        sync_commander_card_stats(self.commander.id)
+
+        names = list(CommanderCardStat.objects.filter(commander=self.commander).values_list("card_name", flat=True))
+        self.assertEqual(names, ["Grave Researcher // Reanimate"])
 
     @patch("commanders.services.requests.get")
     def test_second_sync_fully_replaces_old_rows(self, mock_get):
