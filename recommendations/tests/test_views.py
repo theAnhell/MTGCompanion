@@ -43,6 +43,15 @@ class DeckRecommendationsViewTests(APITestCase):
         cards = {r["cardName"] for r in response.data}
         self.assertIn("Sol Ring", cards)
 
+    def test_unlisted_cut_serializes_null_inclusion_rate(self):
+        Recommendation.objects.create(
+            player=self.owner, deck=self.deck, action=Recommendation.Action.REMOVE,
+            card_name="Pet Card", inclusion_rate=None,
+        )
+        response = self.client.get(f"/api/v1/decks/{self.deck.id}/recommendations")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.data[0]["inclusionRate"])
+
     def test_generate_missing_deck_404s(self):
         response = self.client.post(f"/api/v1/decks/{uuid.uuid4()}/recommendations/generate")
         self.assertEqual(response.status_code, 404)

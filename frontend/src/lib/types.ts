@@ -70,7 +70,8 @@ export interface Recommendation {
   deckId: string
   action: RecommendationAction
   cardName: string
-  inclusionRate: number
+  /** Null for a cut EDHREC doesn't list for this commander at all. */
+  inclusionRate: number | null
   role: ArchetypeRole | null
   sourceType: RecommendationSourceType | null
   sourceDeckId: string | null

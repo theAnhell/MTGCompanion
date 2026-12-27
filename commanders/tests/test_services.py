@@ -98,21 +98,39 @@ class FlattenCardStatsTests(SimpleTestCase):
         self.assertEqual(rows[0]["card_name"], "Card A")
         self.assertEqual(rows[0]["inclusion_rate"], 50.0)
 
-    def test_excludes_cross_cutting_tags(self):
+    def test_includes_top_cards_list(self):
+        # EDHREC puts a commander's most-played cards in "topcards" instead of
+        # their type list — dropping it would lose the biggest staples.
         payload = {
             "container": {
                 "json_dict": {
                     "cardlists": [
                         {
-                            "tag": "highsynergycards",
-                            "header": "High Synergy Cards",
-                            "cardviews": [{"name": "Card B", "num_decks": 10, "potential_decks": 100}],
+                            "tag": "topcards",
+                            "header": "Top Cards",
+                            "cardviews": [{"name": "Swords to Plowshares", "num_decks": 80, "potential_decks": 100}],
                         }
                     ]
                 }
             }
         }
-        self.assertEqual(_flatten_card_stats(payload), [])
+        rows = _flatten_card_stats(payload)
+        self.assertEqual([r["card_name"] for r in rows], ["Swords to Plowshares"])
+        self.assertEqual(rows[0]["inclusion_rate"], 80.0)
+
+    def test_type_list_category_wins_over_cross_cutting_list(self):
+        card = {"name": "Card B", "num_decks": 10, "potential_decks": 100}
+        for order in (["highsynergycards", "creatures"], ["creatures", "highsynergycards"]):
+            payload = {
+                "container": {
+                    "json_dict": {
+                        "cardlists": [{"tag": tag, "header": tag.title(), "cardviews": [card]} for tag in order]
+                    }
+                }
+            }
+            rows = _flatten_card_stats(payload)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["category"], "Creatures")
 
     def test_skips_entries_with_no_potential_decks(self):
         payload = {

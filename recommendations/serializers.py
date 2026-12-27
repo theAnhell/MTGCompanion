@@ -7,7 +7,7 @@ class RecommendationSerializer(serializers.Serializer):
     action = serializers.CharField()
     cardName = serializers.CharField(source="card_name")
     inclusionRate = serializers.DecimalField(
-        source="inclusion_rate", max_digits=5, decimal_places=1, coerce_to_string=False
+        source="inclusion_rate", max_digits=5, decimal_places=1, coerce_to_string=False, allow_null=True
     )
     role = serializers.CharField(allow_null=True)
     sourceType = serializers.CharField(source="source_type", allow_null=True)

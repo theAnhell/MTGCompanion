@@ -26,7 +26,13 @@ function RecommendationRow({ rec, onChange }: { rec: Recommendation; onChange: (
     <li className="flex items-center justify-between gap-3 py-2">
       <div className="flex min-w-0 items-center gap-2 text-sm">
         <span className="truncate font-medium text-primary">{rec.cardName}</span>
-        <span className="tabular-nums shrink-0 text-muted">{rec.inclusionRate}%</span>
+        {rec.inclusionRate == null ? (
+          <span className="shrink-0 text-xs text-muted" title="This commander's EDHREC page doesn't list this card">
+            Not on EDHREC
+          </span>
+        ) : (
+          <span className="tabular-nums shrink-0 text-muted">{rec.inclusionRate}%</span>
+        )}
         {rec.role && <Badge tone="good">{rec.role[0].toUpperCase() + rec.role.slice(1)}</Badge>}
         {rec.sourceType === 'binder' && <Badge>Binder</Badge>}
         {rec.sourceType === 'deck' && rec.sourceDeckId && (
@@ -196,7 +202,7 @@ export function RecommendationsPanel({ deckId }: { deckId: string }) {
           </div>
           <div>
             <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">
-              Low inclusion ({removes.length})
+              Cut candidates ({removes.length})
             </h3>
             <RecommendationList recs={removes} onChange={handleRowChange} emptyMessage="No cut suggestions." />
           </div>

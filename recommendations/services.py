@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Case, DecimalField, F, When
 from django.utils import timezone
 
 from binder.models import BinderCard
@@ -93,6 +94,16 @@ def get_candidate_adds(deck_id, threshold: float | None = None) -> list[dict]:
 
 
 def get_candidate_removes(deck_id, threshold: float | None = None, exclude_basics: bool = True) -> list[dict]:
+    """Cut candidates: deck cards EDHREC rates at or below the threshold for
+    this commander, plus cards its page doesn't list at all
+    (inclusion_rate=None). EDHREC only lists a commander's top couple of
+    hundred cards (down to roughly 5% inclusion), so an unlisted card is
+    played even less than anything it does list — the weakest fits, not
+    unknowns. A cut the player has ignored stays ignored on regeneration
+    (see generate_recommendations), which is how pet cards are kept.
+
+    Unlisted cards are only flagged when the commander has EDHREC data at
+    all — with no data, every card would look unlisted."""
     threshold = settings.RECOMMENDATION_REMOVE_THRESHOLD if threshold is None else threshold
     deck = Deck.objects.get(pk=deck_id)
     deck_cards = deck.cards.exclude(is_commander=True)
@@ -101,12 +112,18 @@ def get_candidate_removes(deck_id, threshold: float | None = None, exclude_basic
     deck_card_names = set(deck_cards.values_list("card_name", flat=True))
     if not deck_card_names:
         return []
-    # Cards absent from EDHREC data entirely (no CommanderCardStat row) are
-    # never flagged — we simply can't judge a card we have no data for.
-    stats = CommanderCardStat.objects.filter(
-        commander_id=deck.commander_id, card_name__in=deck_card_names, inclusion_rate__lte=threshold
+
+    commander_stats = CommanderCardStat.objects.filter(commander_id=deck.commander_id)
+    if not commander_stats.exists():
+        return []
+
+    rates = dict(commander_stats.filter(card_name__in=deck_card_names).values_list("card_name", "inclusion_rate"))
+    rated = sorted(
+        ({"card_name": name, "inclusion_rate": rate} for name, rate in rates.items() if rate <= threshold),
+        key=lambda c: (c["inclusion_rate"], c["card_name"]),
     )
-    return [{"card_name": s.card_name, "inclusion_rate": s.inclusion_rate} for s in stats]
+    unlisted = [{"card_name": name, "inclusion_rate": None} for name in sorted(deck_card_names - rates.keys())]
+    return unlisted + rated
 
 
 def find_best_decks_for_card(player_id, card_name: str, limit: int = 5) -> list[dict]:
@@ -246,7 +263,19 @@ def get_role_gap_adds(deck_id) -> list[dict]:
 
 
 def list_recommendations(deck_id):
-    return Recommendation.objects.filter(deck_id=deck_id).order_by("action", "-inclusion_rate")
+    """Adds best-first (highest inclusion); cuts weakest-first — cards
+    EDHREC doesn't list at all, then lowest inclusion."""
+    return (
+        Recommendation.objects.filter(deck_id=deck_id)
+        .annotate(
+            sort_rate=Case(
+                When(action=Recommendation.Action.ADD, then=-F("inclusion_rate")),
+                default=F("inclusion_rate"),
+                output_field=DecimalField(max_digits=5, decimal_places=1),
+            )
+        )
+        .order_by("action", F("sort_rate").asc(nulls_first=True), "card_name")
+    )
 
 
 def generate_recommendations(deck_id) -> list[Recommendation]:

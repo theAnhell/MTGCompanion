@@ -79,16 +79,23 @@ def _fetch_edhrec_payload(slug: str) -> dict:
 
 def _flatten_card_stats(payload: dict) -> list[dict]:
     cardlists = payload.get("container", {}).get("json_dict", {}).get("cardlists", [])
+    # EDHREC lists each card in only ONE cardlist on a commander page: its
+    # ten most-played cards go under "topcards" (and its highest-synergy
+    # ones under "highliftcards"/"newcards") instead of their type list. So
+    # every list has to be read, or a commander's biggest staples go
+    # missing from the cache entirely. If a card ever does show up twice,
+    # the type list's category wins — it's the more descriptive label.
     by_name: dict[str, dict] = {}
     for cardlist in cardlists:
-        if cardlist.get("tag") not in EDHREC_TYPE_CATEGORY_TAGS:
-            continue
+        is_type_list = cardlist.get("tag") in EDHREC_TYPE_CATEGORY_TAGS
         category = cardlist.get("header", cardlist.get("tag"))
         for card in cardlist.get("cardviews", []):
             name = card.get("name")
             num_decks = card.get("num_decks")
             potential_decks = card.get("potential_decks")
             if not name or not potential_decks:
+                continue
+            if name in by_name and not is_type_list:
                 continue
             by_name[name] = {
                 "card_name": name,

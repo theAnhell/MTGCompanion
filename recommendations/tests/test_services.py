@@ -19,6 +19,7 @@ from recommendations.services import (
     get_card_sources,
     get_player_collection_card_names,
     get_role_gap_adds,
+    list_recommendations,
     update_recommendation,
 )
 
@@ -136,17 +137,30 @@ class GetCandidateRemovesTests(TestCase):
         self.assertNotIn("Plains", names)
 
     def test_basics_included_when_requested(self):
-        # Plains has no CommanderCardStat row, so it still won't show up —
-        # exercising exclude_basics=False without a matching stat row.
+        # Plains has no CommanderCardStat row, so it shows up as unlisted.
         results = get_candidate_removes(self.deck.id, threshold=100.0, exclude_basics=False)
         names = {r["card_name"] for r in results}
-        self.assertNotIn("Plains", names)
+        self.assertIn("Plains", names)
 
-    def test_no_edhrec_data_never_flagged(self):
+    def test_card_not_on_edhrec_flagged_with_null_rate(self):
         DeckCard.objects.create(deck=self.deck, card_name="Unknown Card", quantity=1)
-        results = get_candidate_removes(self.deck.id, threshold=100.0)
-        names = {r["card_name"] for r in results}
-        self.assertNotIn("Unknown Card", names)
+        results = get_candidate_removes(self.deck.id, threshold=20.0)
+        self.assertIn({"card_name": "Unknown Card", "inclusion_rate": None}, results)
+
+    def test_unlisted_cards_come_before_rated_cuts_lowest_first(self):
+        DeckCard.objects.create(deck=self.deck, card_name="Unknown Card", quantity=1)
+        DeckCard.objects.create(deck=self.deck, card_name="Weaker Card", quantity=1)
+        CommanderCardStat.objects.create(
+            commander=self.commander, card_name="Weaker Card", category="c", num_decks=1,
+            potential_decks=1, inclusion_rate=2.0,
+        )
+        results = get_candidate_removes(self.deck.id, threshold=20.0)
+        self.assertEqual([r["card_name"] for r in results], ["Unknown Card", "Weaker Card", "Weak Card"])
+
+    def test_commander_without_edhrec_data_flags_nothing(self):
+        CommanderCardStat.objects.filter(commander=self.commander).delete()
+        DeckCard.objects.create(deck=self.deck, card_name="Unknown Card", quantity=1)
+        self.assertEqual(get_candidate_removes(self.deck.id, threshold=100.0), [])
 
 
 class FindBestDecksForCardTests(TestCase):
@@ -403,6 +417,33 @@ class GenerateRecommendationsTests(TestCase):
         generate_recommendations(self.deck.id)
         self.assertFalse(Recommendation.objects.filter(pk=stale.id).exists())
 
+    @override_settings(
+        RECOMMENDATION_ADD_THRESHOLD=40.0,
+        RECOMMENDATION_REMOVE_THRESHOLD=20.0,
+        DECK_TARGET_RAMP=0, DECK_TARGET_DRAW=0, DECK_TARGET_REMOVAL=0, DECK_TARGET_LANDS=0,
+    )
+    def test_unlisted_card_becomes_remove_row_with_null_rate(self):
+        DeckCard.objects.create(deck=self.deck, card_name="Unlisted Card", quantity=1)
+        generate_recommendations(self.deck.id)
+        rec = Recommendation.objects.get(deck=self.deck, card_name="Unlisted Card")
+        self.assertEqual(rec.action, Recommendation.Action.REMOVE)
+        self.assertIsNone(rec.inclusion_rate)
+
+    @override_settings(
+        RECOMMENDATION_ADD_THRESHOLD=40.0,
+        RECOMMENDATION_REMOVE_THRESHOLD=20.0,
+        DECK_TARGET_RAMP=0, DECK_TARGET_DRAW=0, DECK_TARGET_REMOVAL=0, DECK_TARGET_LANDS=0,
+    )
+    def test_ignored_unlisted_cut_stays_ignored(self):
+        DeckCard.objects.create(deck=self.deck, card_name="Pet Card", quantity=1)
+        generate_recommendations(self.deck.id)
+        Recommendation.objects.filter(card_name="Pet Card").update(status=Recommendation.Status.IGNORED)
+
+        generate_recommendations(self.deck.id)
+
+        recs = Recommendation.objects.filter(deck=self.deck, card_name="Pet Card")
+        self.assertEqual([r.status for r in recs], [Recommendation.Status.IGNORED])
+
     @patch("recommendations.services.sync_commander_card_stats")
     def test_stale_commander_triggers_sync(self, mock_sync):
         self.commander.edhrec_synced_at = None
@@ -445,3 +486,23 @@ class UpdateRecommendationTests(TestCase):
         updated = update_recommendation(self.rec.id)
         self.assertEqual(updated.status, Recommendation.Status.PROPOSED)
         self.assertIsNone(updated.applied_at)
+
+
+class ListRecommendationsTests(TestCase):
+    def test_adds_best_first_then_cuts_weakest_first(self):
+        owner = Player.objects.create(id=uuid.uuid4(), name="Owner")
+        deck = Deck.objects.create(id=uuid.uuid4(), owner=owner, commander=_fresh_commander())
+
+        def rec(action, name, rate):
+            Recommendation.objects.create(player=owner, deck=deck, action=action, card_name=name, inclusion_rate=rate)
+
+        rec(Recommendation.Action.ADD, "Add 60", 60.0)
+        rec(Recommendation.Action.ADD, "Add 90", 90.0)
+        rec(Recommendation.Action.REMOVE, "Cut 10", 10.0)
+        rec(Recommendation.Action.REMOVE, "Cut unlisted", None)
+        rec(Recommendation.Action.REMOVE, "Cut 3", 3.0)
+
+        self.assertEqual(
+            [r.card_name for r in list_recommendations(deck.id)],
+            ["Add 90", "Add 60", "Cut unlisted", "Cut 3", "Cut 10"],
+        )

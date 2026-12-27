@@ -39,7 +39,10 @@ class Recommendation(models.Model):
     deck = models.ForeignKey(Deck, on_delete=models.CASCADE, db_column="deck_id", related_name="recommendations")
     action = models.CharField(max_length=10, choices=Action.choices)
     card_name = models.TextField()
-    inclusion_rate = models.DecimalField(max_digits=5, decimal_places=1)
+    # Null for a REMOVE row on a card the commander's EDHREC page doesn't list
+    # at all — below EDHREC's own cutoff, so the weakest fit of all rather
+    # than an unknown (see recommendations.services.get_candidate_removes).
+    inclusion_rate = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
     # Null for plain inclusion-rate-driven suggestions; set when this add
     # specifically exists to close an archetype role gap (see
     # recommendations.services.get_role_gap_adds).
