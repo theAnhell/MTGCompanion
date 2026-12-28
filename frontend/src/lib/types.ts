@@ -80,6 +80,8 @@ export interface Recommendation {
   sourceType: RecommendationSourceType | null
   sourceDeckId: string | null
   sourceDeckName: string | null
+  /** The other half of a one-for-one swap (add ↔ cut), if paired. */
+  pairId: string | null
   status: RecommendationStatus
   appliedAt: string | null
   createdAt: string

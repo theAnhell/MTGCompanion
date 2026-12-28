@@ -64,6 +64,10 @@ class Recommendation(models.Model):
     # renamed or deleted, without an extra join to render it.
     source_deck_id = models.UUIDField(null=True, blank=True)
     source_deck_name = models.TextField(null=True, blank=True)
+    # The other half of a one-for-one swap (an ADD points at its REMOVE and
+    # vice versa), set by generate_recommendations via pair_swaps. Null for
+    # unpaired suggestions; cleared if the partner row is deleted.
+    pair = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PROPOSED)
     applied_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

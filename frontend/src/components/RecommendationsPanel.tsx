@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Check, CheckCheck, RotateCcw, Sparkles, X } from 'lucide-react'
+import { ArrowLeftRight, Check, CheckCheck, RotateCcw, Sparkles, X } from 'lucide-react'
 import { ApiError, generateRecommendations, getRecommendations, updateRecommendation } from '../lib/api'
 import { useApi } from '../lib/useApi'
 import { LoadingState, ErrorState } from './AsyncState'
@@ -9,10 +9,172 @@ import { Badge } from './Badge'
 import { SynergyTag } from './SynergyTag'
 import type { Recommendation } from '../lib/types'
 
+function RecommendationInfo({ rec }: { rec: Recommendation }) {
+  return (
+    <>
+      <span className="truncate font-medium text-primary">{rec.cardName}</span>
+      {rec.inclusionRate == null ? (
+        <span className="shrink-0 text-xs text-muted" title="This commander's EDHREC page doesn't list this card">
+          Not on EDHREC
+        </span>
+      ) : (
+        <>
+          <span className="tabular-nums shrink-0 text-muted">{rec.inclusionRate}%</span>
+          <SynergyTag synergy={rec.synergy} />
+        </>
+      )}
+      {rec.role && <Badge tone="good">{rec.role[0].toUpperCase() + rec.role.slice(1)}</Badge>}
+      {rec.sourceType === 'binder' && <Badge>Binder</Badge>}
+      {rec.sourceType === 'deck' && rec.sourceDeckId && (
+        <Link
+          to={`/decks/${rec.sourceDeckId}`}
+          className="truncate text-xs text-muted hover:text-series-1 hover:underline"
+        >
+          from {rec.sourceDeckName}
+        </Link>
+      )}
+    </>
+  )
+}
+
+const iconButtonClass = 'rounded-md p-1.5 text-muted hover:bg-primary/5 hover:text-primary disabled:opacity-40'
+
+type RecUpdate = { status?: Recommendation['status']; applied?: boolean }
+
+/** An add and its paired cut, acted on together. Ignoring one side only
+ * (keep the cut card, or skip the add) breaks the pair, and both rows then
+ * show in their own lists. */
+function SwapRow({
+  add,
+  cut,
+  onChange,
+}: {
+  add: Recommendation
+  cut: Recommendation
+  onChange: (r: Recommendation) => void
+}) {
+  const [busy, setBusy] = useState(false)
+
+  async function apply(targets: Recommendation[], update: RecUpdate) {
+    setBusy(true)
+    try {
+      const updated = await Promise.all(targets.map((r) => updateRecommendation(r.id, update)))
+      updated.forEach(onChange)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const approved = add.status === 'approved'
+
+  return (
+    <li className="flex items-center justify-between gap-3 py-2">
+      <div className="grid min-w-0 flex-1 gap-1 text-sm sm:grid-cols-[1fr_auto_1fr] sm:items-center sm:gap-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0 font-semibold text-series-1">+</span>
+          <RecommendationInfo rec={add} />
+          {!approved && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => apply([add], { status: 'ignored' })}
+              className={iconButtonClass}
+              aria-label={`Skip adding ${add.cardName}`}
+              title={`Skip adding ${add.cardName}`}
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+        <ArrowLeftRight size={14} className="hidden shrink-0 text-muted sm:block" aria-hidden />
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0 font-semibold text-critical">−</span>
+          <RecommendationInfo rec={cut} />
+          {!approved && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => apply([cut], { status: 'ignored' })}
+              className={iconButtonClass}
+              aria-label={`Keep ${cut.cardName}`}
+              title={`Keep ${cut.cardName}`}
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-0.5">
+        {approved && <Badge tone="good">Approved</Badge>}
+        {approved ? (
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => apply([add, cut], { applied: true })}
+              className={iconButtonClass}
+              aria-label="Mark swap as made"
+              title="Mark swap as made"
+            >
+              <CheckCheck size={14} />
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => apply([add, cut], { status: 'proposed' })}
+              className={iconButtonClass}
+              aria-label="Reconsider swap"
+              title="Reconsider swap"
+            >
+              <RotateCcw size={14} />
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => apply([add, cut], { status: 'approved' })}
+            className={iconButtonClass}
+            aria-label="Approve swap"
+            title="Approve swap"
+          >
+            <Check size={14} />
+          </button>
+        )}
+      </div>
+    </li>
+  )
+}
+
+/** Swaps whose two halves are both still open and in the same state; any
+ * other row (made, ignored, or partner gone) is listed on its own. */
+function splitSwaps(list: Recommendation[]) {
+  const byId = new Map(list.map((r) => [r.id, r]))
+  const swaps: { add: Recommendation; cut: Recommendation }[] = []
+  const paired = new Set<string>()
+  for (const add of list) {
+    if (add.action !== 'add' || !add.pairId) continue
+    const cut = byId.get(add.pairId)
+    if (
+      !cut ||
+      cut.pairId !== add.id ||
+      add.appliedAt ||
+      cut.appliedAt ||
+      add.status === 'ignored' ||
+      add.status !== cut.status
+    ) {
+      continue
+    }
+    swaps.push({ add, cut })
+    paired.add(add.id).add(cut.id)
+  }
+  return { swaps, rest: list.filter((r) => !paired.has(r.id)) }
+}
+
 function RecommendationRow({ rec, onChange }: { rec: Recommendation; onChange: (r: Recommendation) => void }) {
   const [busy, setBusy] = useState(false)
 
-  async function apply(update: { status?: Recommendation['status']; applied?: boolean }) {
+  async function apply(update: RecUpdate) {
     setBusy(true)
     try {
       onChange(await updateRecommendation(rec.id, update))
@@ -21,32 +183,10 @@ function RecommendationRow({ rec, onChange }: { rec: Recommendation; onChange: (
     }
   }
 
-  const iconButtonClass = 'rounded-md p-1.5 text-muted hover:bg-primary/5 hover:text-primary disabled:opacity-40'
-
   return (
     <li className="flex items-center justify-between gap-3 py-2">
       <div className="flex min-w-0 items-center gap-2 text-sm">
-        <span className="truncate font-medium text-primary">{rec.cardName}</span>
-        {rec.inclusionRate == null ? (
-          <span className="shrink-0 text-xs text-muted" title="This commander's EDHREC page doesn't list this card">
-            Not on EDHREC
-          </span>
-        ) : (
-          <>
-            <span className="tabular-nums shrink-0 text-muted">{rec.inclusionRate}%</span>
-            <SynergyTag synergy={rec.synergy} />
-          </>
-        )}
-        {rec.role && <Badge tone="good">{rec.role[0].toUpperCase() + rec.role.slice(1)}</Badge>}
-        {rec.sourceType === 'binder' && <Badge>Binder</Badge>}
-        {rec.sourceType === 'deck' && rec.sourceDeckId && (
-          <Link
-            to={`/decks/${rec.sourceDeckId}`}
-            className="truncate text-xs text-muted hover:text-series-1 hover:underline"
-          >
-            from {rec.sourceDeckName}
-          </Link>
-        )}
+        <RecommendationInfo rec={rec} />
         {rec.appliedAt ? (
           <Badge tone="good">Made</Badge>
         ) : rec.status === 'approved' ? (
@@ -169,8 +309,9 @@ export function RecommendationsPanel({ deckId }: { deckId: string }) {
   }
 
   const list = recs ?? []
-  const adds = list.filter((r) => r.action === 'add')
-  const removes = list.filter((r) => r.action === 'remove')
+  const { swaps, rest } = splitSwaps(list)
+  const adds = rest.filter((r) => r.action === 'add')
+  const removes = rest.filter((r) => r.action === 'remove')
 
   return (
     <SectionCard
@@ -197,18 +338,30 @@ export function RecommendationsPanel({ deckId }: { deckId: string }) {
           No recommendations yet — click Generate to compare this deck against your binder and other decks.
         </p>
       ) : (
-        <div className="grid gap-6 sm:grid-cols-2">
-          <div>
-            <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">
-              From your collection ({adds.length})
-            </h3>
-            <RecommendationList recs={adds} onChange={handleRowChange} emptyMessage="No add suggestions." />
-          </div>
-          <div>
-            <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">
-              Cut candidates ({removes.length})
-            </h3>
-            <RecommendationList recs={removes} onChange={handleRowChange} emptyMessage="No cut suggestions." />
+        <div className="flex flex-col gap-6">
+          {swaps.length > 0 && (
+            <div>
+              <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">Swaps ({swaps.length})</h3>
+              <ul className="flex flex-col divide-y divide-gridline">
+                {swaps.map(({ add, cut }) => (
+                  <SwapRow key={add.id} add={add} cut={cut} onChange={handleRowChange} />
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="grid gap-6 sm:grid-cols-2">
+            <div>
+              <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">
+                {swaps.length > 0 ? 'Other adds' : 'From your collection'} ({adds.length})
+              </h3>
+              <RecommendationList recs={adds} onChange={handleRowChange} emptyMessage="No add suggestions." />
+            </div>
+            <div>
+              <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">
+                {swaps.length > 0 ? 'Other cuts' : 'Cut candidates'} ({removes.length})
+              </h3>
+              <RecommendationList recs={removes} onChange={handleRowChange} emptyMessage="No cut suggestions." />
+            </div>
           </div>
         </div>
       )}

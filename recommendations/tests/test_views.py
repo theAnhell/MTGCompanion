@@ -51,6 +51,7 @@ class DeckRecommendationsViewTests(APITestCase):
         response = self.client.get(f"/api/v1/decks/{self.deck.id}/recommendations")
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.data[0]["inclusionRate"])
+        self.assertIsNone(response.data[0]["pairId"])
 
     def test_generate_missing_deck_404s(self):
         response = self.client.post(f"/api/v1/decks/{uuid.uuid4()}/recommendations/generate")

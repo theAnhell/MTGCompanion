@@ -259,6 +259,75 @@ def find_binder_card_fits(player_id) -> list[dict]:
     return sorted(best_by_card.values(), key=lambda r: r["score"], reverse=True)
 
 
+def _role_targets() -> dict[str, int]:
+    return {
+        "ramp": settings.DECK_TARGET_RAMP,
+        "draw": settings.DECK_TARGET_DRAW,
+        "removal": settings.DECK_TARGET_REMOVAL,
+        "land": settings.DECK_TARGET_LANDS,
+    }
+
+
+def pair_swaps(
+    adds: list[dict],
+    cuts: list[dict],
+    roles_by_name: dict[str, list[str]],
+    role_counts: dict[str, int],
+    targets: dict[str, int],
+) -> list[tuple[str, str]]:
+    """Pairs adds with cuts into one-for-one swaps so following the
+    suggestions keeps the deck at its size. Adds are taken best first
+    (highest score); each gets the weakest remaining cut (unlisted cards
+    first, then lowest score) that
+
+    - scores lower than the add (an unlisted cut always does), and
+    - wouldn't take any ramp/draw/removal/land count below its target —
+      unless the add brings that same role back (a land for a land).
+
+    Among equally weak cuts (every unlisted card ties), a like-for-like
+    one is preferred — a land for a land, a removal spell for a removal
+    spell — unless the add is filling a role that's under target, where
+    cutting the same role would undo it.
+
+    Role counts are updated as swaps are made, so two swaps can't both
+    spend the same spare land. Adds and cuts left over stay unpaired.
+    Returns (add card name, cut card name) pairs."""
+    counts = dict(role_counts)
+    remaining_cuts = list(cuts)
+    pairs = []
+    for add in sorted(adds, key=lambda c: (-c["score"], c["card_name"])):
+        add_roles = set(roles_by_name.get(add["card_name"], []))
+
+        def is_valid(cut):
+            if cut["score"] is not None and cut["score"] >= add["score"]:
+                return False
+            lost = set(roles_by_name.get(cut["card_name"], [])) - add_roles
+            return all(counts.get(r, 0) - 1 >= targets.get(r, 0) for r in lost)
+
+        def preference(cut):
+            shared = add_roles & set(roles_by_name.get(cut["card_name"], []))
+            if not shared:
+                fit = 1
+            elif all(counts.get(r, 0) >= targets.get(r, 0) for r in shared):
+                fit = 0  # like-for-like with room to spare
+            else:
+                fit = 2  # would undo the gap the add is filling
+            return (cut["score"] is not None, cut["score"] or 0, fit, cut["card_name"])
+
+        valid = [c for c in remaining_cuts if is_valid(c)]
+        if not valid:
+            continue
+        cut = min(valid, key=preference)
+        cut_roles = set(roles_by_name.get(cut["card_name"], []))
+        for r in add_roles - cut_roles:
+            counts[r] = counts.get(r, 0) + 1
+        for r in cut_roles - add_roles:
+            counts[r] -= 1
+        remaining_cuts.remove(cut)
+        pairs.append((add["card_name"], cut["card_name"]))
+    return pairs
+
+
 def get_role_gap_adds(deck_id) -> list[dict]:
     """For each archetype role under target (settings.DECK_TARGET_*), suggest
     collection cards tagged with that role that also appear in the
@@ -267,12 +336,7 @@ def get_role_gap_adds(deck_id) -> list[dict]:
     the commander's EDHREC list never gets suggested."""
     deck = Deck.objects.get(pk=deck_id)
     role_counts = get_deck_role_counts(deck_id)
-    targets = {
-        "ramp": settings.DECK_TARGET_RAMP,
-        "draw": settings.DECK_TARGET_DRAW,
-        "removal": settings.DECK_TARGET_REMOVAL,
-        "land": settings.DECK_TARGET_LANDS,
-    }
+    targets = _role_targets()
 
     collection_names = get_player_collection_card_names(deck.owner_id, exclude_deck_id=deck.id)
     deck_card_names = set(deck.cards.values_list("card_name", flat=True))
@@ -316,7 +380,10 @@ def list_recommendations(deck_id):
 def generate_recommendations(deck_id) -> list[Recommendation]:
     """Refreshes PROPOSED recommendations for a deck. APPROVED/IGNORED rows
     are left untouched — regeneration never overwrites a decision already
-    made on a given (deck, action, card) triple."""
+    made on a given (deck, action, card) triple.
+
+    New adds and cuts are paired into swaps where possible (pair_swaps);
+    each side of a swap points at the other via `pair`."""
     deck = Deck.objects.select_related("commander").get(pk=deck_id)
     if is_stale(deck.commander):
         sync_commander_card_stats(deck.commander_id)
@@ -360,6 +427,28 @@ def generate_recommendations(deck_id) -> list[Recommendation]:
             for action, candidate in candidates
             if (action, candidate["card_name"]) not in decided_keys
         ]
+
+        new_adds = [r for r in rows if r.action == Recommendation.Action.ADD]
+        new_cuts = [r for r in rows if r.action == Recommendation.Action.REMOVE]
+        if new_adds and new_cuts:
+            names = [r.card_name for r in rows]
+            roles_by_name = dict(Card.objects.filter(name__in=names).values_list("name", "roles"))
+            pairs = pair_swaps(
+                [{"card_name": r.card_name, "score": r.score} for r in new_adds],
+                [{"card_name": r.card_name, "score": r.score} for r in new_cuts],
+                roles_by_name,
+                get_deck_role_counts(deck_id),
+                _role_targets(),
+            )
+            adds_by_card = {r.card_name: r for r in new_adds}
+            cuts_by_card = {r.card_name: r for r in new_cuts}
+            # Both rows of a pair are inserted in the same statement; the
+            # self-FK is DEFERRABLE INITIALLY DEFERRED on Postgres (Django's
+            # default), so the cross-references are checked at commit.
+            for add_name, cut_name in pairs:
+                add, cut = adds_by_card[add_name], cuts_by_card[cut_name]
+                add.pair_id, cut.pair_id = cut.id, add.id
+
         Recommendation.objects.bulk_create(rows)
 
     return list(list_recommendations(deck_id))

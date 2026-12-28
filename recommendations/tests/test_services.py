@@ -21,6 +21,7 @@ from recommendations.services import (
     get_player_collection_card_names,
     get_role_gap_adds,
     list_recommendations,
+    pair_swaps,
     update_recommendation,
 )
 
@@ -602,3 +603,129 @@ class SynergyRankingTests(TestCase):
         generate_recommendations(self.deck.id)
         rec = Recommendation.objects.get(deck=self.deck, card_name="Signature")
         self.assertEqual((rec.synergy, rec.score), (56.0, 92.0))
+
+
+class PairSwapsTests(SimpleTestCase):
+    TARGETS = {"ramp": 10, "draw": 10, "removal": 10, "land": 36}
+    COUNTS = {"ramp": 12, "draw": 12, "removal": 12, "land": 37}
+
+    def _pair(self, adds, cuts, roles=None, counts=None):
+        return pair_swaps(
+            [{"card_name": n, "score": sc} for n, sc in adds],
+            [{"card_name": n, "score": sc} for n, sc in cuts],
+            roles or {},
+            counts or self.COUNTS,
+            self.TARGETS,
+        )
+
+    def test_best_add_gets_weakest_cut(self):
+        pairs = self._pair([("Good", 70.0), ("Best", 90.0)], [("Meh", 12.0), ("Worst", 3.0)])
+        self.assertEqual(pairs, [("Best", "Worst"), ("Good", "Meh")])
+
+    def test_unlisted_cut_is_weakest_and_always_pairable(self):
+        pairs = self._pair([("Add", 41.0)], [("Rated", 10.0), ("Unlisted", None)])
+        self.assertEqual(pairs, [("Add", "Unlisted")])
+
+    def test_no_swap_when_cut_scores_higher_than_add(self):
+        self.assertEqual(self._pair([("Add", 15.0)], [("Cut", 18.0)]), [])
+
+    def test_leftovers_stay_unpaired(self):
+        pairs = self._pair([("A1", 80.0), ("A2", 70.0)], [("C1", 5.0)])
+        self.assertEqual(pairs, [("A1", "C1")])
+
+    def test_wont_cut_role_below_target(self):
+        counts = {**self.COUNTS, "removal": 10}  # at target: no spare removal
+        pairs = self._pair(
+            [("Creature", 80.0)], [("Removal Spell", 2.0), ("Filler", 8.0)],
+            roles={"Removal Spell": ["removal"]}, counts=counts,
+        )
+        self.assertEqual(pairs, [("Creature", "Filler")])
+
+    def test_like_for_like_role_swap_allowed_at_target(self):
+        counts = {**self.COUNTS, "removal": 10}
+        pairs = self._pair(
+            [("Better Removal", 80.0)], [("Worse Removal", 2.0)],
+            roles={"Better Removal": ["removal"], "Worse Removal": ["removal"]}, counts=counts,
+        )
+        self.assertEqual(pairs, [("Better Removal", "Worse Removal")])
+
+    def test_spare_land_only_spent_once(self):
+        # 37 lands vs target 36: one land may go, the second cut must be a nonland.
+        pairs = self._pair(
+            [("A1", 80.0), ("A2", 70.0)], [("Tapland 1", 1.0), ("Tapland 2", 2.0), ("Spell", 9.0)],
+            roles={"Tapland 1": ["land"], "Tapland 2": ["land"]},
+        )
+        self.assertEqual(pairs, [("A1", "Tapland 1"), ("A2", "Spell")])
+
+    def test_prefers_like_for_like_among_equally_weak_cuts(self):
+        pairs = self._pair(
+            [("Good Land", 60.0)], [("A Creature", None), ("B Land", None)],
+            roles={"Good Land": ["land"], "B Land": ["land"]},
+        )
+        self.assertEqual(pairs, [("Good Land", "B Land")])
+
+    def test_gap_filling_add_avoids_cutting_same_role(self):
+        counts = {**self.COUNTS, "land": 35}  # under the 36 target
+        pairs = self._pair(
+            [("Good Land", 60.0)], [("A Land", None), ("B Creature", None)],
+            roles={"Good Land": ["land"], "A Land": ["land"]}, counts=counts,
+        )
+        self.assertEqual(pairs, [("Good Land", "B Creature")])
+
+    def test_lower_score_still_beats_like_for_like(self):
+        pairs = self._pair(
+            [("Good Land", 60.0)], [("Bad Creature", 2.0), ("Okay Land", 9.0)],
+            roles={"Good Land": ["land"], "Okay Land": ["land"]},
+        )
+        self.assertEqual(pairs, [("Good Land", "Bad Creature")])
+
+    def test_add_filling_role_frees_that_role_for_a_later_cut(self):
+        counts = {**self.COUNTS, "ramp": 10}
+        pairs = self._pair(
+            [("Signet", 80.0), ("Creature", 70.0)], [("Bad Rock", 1.0), ("Filler", 5.0)],
+            roles={"Signet": ["ramp"], "Bad Rock": ["ramp"]}, counts=counts,
+        )
+        # Signet swaps for Bad Rock like-for-like; ramp stays at 10.
+        self.assertEqual(pairs, [("Signet", "Bad Rock"), ("Creature", "Filler")])
+
+
+@override_settings(
+    RECOMMENDATION_ADD_THRESHOLD=40.0, RECOMMENDATION_REMOVE_THRESHOLD=20.0,
+    DECK_TARGET_RAMP=0, DECK_TARGET_DRAW=0, DECK_TARGET_REMOVAL=0, DECK_TARGET_LANDS=0,
+)
+class GenerateSwapPairingTests(TestCase):
+    def setUp(self):
+        self.owner = Player.objects.create(id=uuid.uuid4(), name="Owner")
+        self.commander = _fresh_commander()
+        self.deck = Deck.objects.create(id=uuid.uuid4(), owner=self.owner, commander=self.commander)
+        BinderCard.objects.create(id=uuid.uuid4(), player=self.owner, card_name="Good Add", quantity=1)
+        DeckCard.objects.create(deck=self.deck, card_name="Bad Card", quantity=1)
+        for name, rate in (("Good Add", 90.0), ("Bad Card", 1.0)):
+            CommanderCardStat.objects.create(
+                commander=self.commander, card_name=name, category="c", num_decks=1,
+                potential_decks=1, inclusion_rate=rate,
+            )
+
+    def test_add_and_cut_point_at_each_other(self):
+        generate_recommendations(self.deck.id)
+        add = Recommendation.objects.get(deck=self.deck, card_name="Good Add")
+        cut = Recommendation.objects.get(deck=self.deck, card_name="Bad Card")
+        self.assertEqual((add.pair_id, cut.pair_id), (cut.id, add.id))
+
+    def test_regenerate_repairs_without_dangling_pairs(self):
+        generate_recommendations(self.deck.id)
+        generate_recommendations(self.deck.id)
+        self.assertEqual(Recommendation.objects.filter(deck=self.deck).count(), 2)
+        add = Recommendation.objects.get(deck=self.deck, card_name="Good Add")
+        self.assertEqual(add.pair.card_name, "Bad Card")
+
+    def test_decided_partner_unpaired_when_other_side_regenerates(self):
+        generate_recommendations(self.deck.id)
+        Recommendation.objects.filter(card_name="Good Add").update(status=Recommendation.Status.APPROVED)
+
+        generate_recommendations(self.deck.id)
+
+        add = Recommendation.objects.get(deck=self.deck, card_name="Good Add")
+        cut = Recommendation.objects.get(deck=self.deck, card_name="Bad Card")
+        self.assertIsNone(add.pair_id)
+        self.assertIsNone(cut.pair_id)

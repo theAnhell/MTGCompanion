@@ -15,6 +15,7 @@ class RecommendationSerializer(serializers.Serializer):
     sourceType = serializers.CharField(source="source_type", allow_null=True)
     sourceDeckId = serializers.UUIDField(source="source_deck_id", allow_null=True)
     sourceDeckName = serializers.CharField(source="source_deck_name", allow_null=True)
+    pairId = serializers.UUIDField(source="pair_id", allow_null=True)
     status = serializers.CharField()
     appliedAt = serializers.DateTimeField(source="applied_at", allow_null=True)
     createdAt = serializers.DateTimeField(source="created_at")
