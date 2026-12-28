@@ -128,7 +128,7 @@ export function BinderPage() {
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         <StatTile label="Unique cards" value={binder.data?.length ?? 0} />
         <StatTile label="Total cards" value={totalQuantity} />
-        <StatTile label="With a deck fit" value={fitCount} sublabel="per EDHREC inclusion" />
+        <StatTile label="With a deck fit" value={fitCount} sublabel="worth adding, per EDHREC" />
       </div>
 
       {importing && (

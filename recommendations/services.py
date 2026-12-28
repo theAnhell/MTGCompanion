@@ -158,12 +158,25 @@ def get_candidate_removes(deck_id, threshold: float | None = None, exclude_basic
     return unlisted + rated
 
 
+def _refresh_stale_commanders(commanders) -> None:
+    """Re-syncs any commander whose cached EDHREC data is stale. A failed
+    sync (EDHREC down, a bad slug) is skipped rather than raised — the
+    commander's existing cached data, if any, is used as-is."""
+    for commander in commanders:
+        if is_stale(commander):
+            try:
+                sync_commander_card_stats(commander.id)
+            except Exception:
+                continue
+
+
 def find_best_decks_for_card(player_id, card_name: str, limit: int = 5) -> list[dict]:
     """The inverse of get_candidate_adds: given one card, rank the player's
     OTHER decks (excluding any that already run it) by how strongly their
-    commander's EDHREC page recommends it (fit score: inclusion + synergy). Decks whose commander has no
-    CommanderCardStat row for this card are dropped entirely — same "no data,
-    no suggestion" convention as get_candidate_adds."""
+    commander's EDHREC page recommends it (fit score: inclusion + synergy).
+    Decks whose commander has no CommanderCardStat row for this card are
+    dropped entirely — same "no data, no suggestion" convention as
+    get_candidate_adds."""
     decks = list(Deck.objects.filter(owner_id=player_id).select_related("commander"))
     if not decks:
         return []
@@ -177,12 +190,7 @@ def find_best_decks_for_card(player_id, card_name: str, limit: int = 5) -> list[
     if not candidate_decks:
         return []
 
-    for commander in {d.commander for d in candidate_decks}:
-        if is_stale(commander):
-            try:
-                sync_commander_card_stats(commander.id)
-            except Exception:
-                continue
+    _refresh_stale_commanders({d.commander for d in candidate_decks})
 
     stats_by_commander = {
         s.commander_id: _scored(card_name, s.inclusion_rate, s.synergy)
@@ -208,14 +216,19 @@ def find_best_decks_for_card(player_id, card_name: str, limit: int = 5) -> list[
     return results[:limit]
 
 
-def find_binder_card_fits(player_id) -> list[dict]:
+def find_binder_card_fits(player_id, threshold: float | None = None) -> list[dict]:
     """For every card in the player's binder, the single deck (among the
-    player's own) that wants it most per EDHREC (highest fit score) — skipping decks that
-    already run the card. Batched in a handful of queries rather than
-    looping find_best_decks_for_card per card, since a binder can run into
-    the hundreds of cards. Cards with no matching deck are simply absent
-    from the result — the point is a worklist of binder cards worth moving
-    into a deck, not a review of the whole binder."""
+    player's own) that wants it most per EDHREC (highest fit score) —
+    skipping decks that already run the card. Batched in a handful of
+    queries rather than looping find_best_decks_for_card per card, since a
+    binder can run into the hundreds of cards.
+
+    Only fits scoring at or above the threshold (default: the add
+    threshold, so a binder fit is exactly a card that would be suggested as
+    an add for that deck) are returned; the point is a worklist of binder
+    cards worth moving into a deck, not a review of the whole binder.
+    Stale commanders are re-synced first, like find_best_decks_for_card."""
+    threshold = settings.RECOMMENDATION_ADD_THRESHOLD if threshold is None else threshold
     binder_card_names = set(BinderCard.objects.filter(player_id=player_id).values_list("card_name", flat=True))
     if not binder_card_names:
         return []
@@ -223,6 +236,8 @@ def find_binder_card_fits(player_id) -> list[dict]:
     decks = list(Deck.objects.filter(owner_id=player_id).select_related("commander"))
     if not decks:
         return []
+
+    _refresh_stale_commanders({d.commander for d in decks})
 
     already_in_deck = set(
         DeckCard.objects.filter(deck_id__in=[d.id for d in decks], card_name__in=binder_card_names).values_list(
@@ -256,7 +271,8 @@ def find_binder_card_fits(player_id) -> list[dict]:
                     "edhrec_url": get_edhrec_url(d.commander),
                 }
 
-    return sorted(best_by_card.values(), key=lambda r: r["score"], reverse=True)
+    fits = [fit for fit in best_by_card.values() if fit["score"] >= threshold]
+    return sorted(fits, key=lambda r: (-r["score"], r["card_name"]))
 
 
 def _role_targets() -> dict[str, int]:

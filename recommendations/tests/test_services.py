@@ -256,13 +256,45 @@ class FindBinderCardFitsTests(TestCase):
 
     def test_card_already_in_best_deck_falls_back_to_next_best(self):
         DeckCard.objects.create(deck=self.deck_b, card_name="Sol Ring", quantity=1)
-        results = find_binder_card_fits(self.owner.id)
+        results = find_binder_card_fits(self.owner.id, threshold=0.0)
         sol_ring = next(r for r in results if r["card_name"] == "Sol Ring")
         self.assertEqual(sol_ring["deck_id"], self.deck_a.id)
 
     def test_empty_binder_returns_empty(self):
         BinderCard.objects.filter(player=self.owner).delete()
         self.assertEqual(find_binder_card_fits(self.owner.id), [])
+
+    def test_fit_below_threshold_is_dropped(self):
+        # Best remaining deck only scores 30.
+        DeckCard.objects.create(deck=self.deck_b, card_name="Sol Ring", quantity=1)
+        self.assertEqual(find_binder_card_fits(self.owner.id, threshold=40.0), [])
+
+    def test_fit_at_threshold_is_kept(self):
+        results = find_binder_card_fits(self.owner.id, threshold=90.0)
+        self.assertEqual([r["card_name"] for r in results], ["Sol Ring"])
+
+    @override_settings(RECOMMENDATION_ADD_THRESHOLD=95.0)
+    def test_defaults_to_add_threshold(self):
+        self.assertEqual(find_binder_card_fits(self.owner.id), [])
+
+    @patch("recommendations.services.sync_commander_card_stats")
+    def test_stale_commander_is_resynced(self, mock_sync):
+        self.commander_a.edhrec_synced_at = None
+        self.commander_a.save(update_fields=["edhrec_synced_at"])
+
+        find_binder_card_fits(self.owner.id)
+
+        mock_sync.assert_called_once_with(self.commander_a.id)
+
+    @patch("recommendations.services.sync_commander_card_stats", side_effect=RuntimeError("EDHREC down"))
+    def test_failed_resync_falls_back_to_cached_data(self, mock_sync):
+        self.commander_b.edhrec_synced_at = None
+        self.commander_b.save(update_fields=["edhrec_synced_at"])
+
+        results = find_binder_card_fits(self.owner.id, threshold=0.0)
+
+        mock_sync.assert_called_once_with(self.commander_b.id)
+        self.assertEqual(results[0]["deck_id"], self.deck_b.id)
 
 
 class GetCardSourcesTests(TestCase):
